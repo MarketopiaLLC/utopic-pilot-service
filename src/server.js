@@ -15,6 +15,7 @@ export function handle(req, res) {
   switch (url.pathname) {
     case '/healthz': return send(res, 200, 'ok', 'text/plain');
     case '/': return send(res, 200, { service: 'utopic-pilot-service', message: 'Hello from the Utopic pilot service' });
+    case '/ping': return send(res, 200, { pong: true });
     case '/greet': return send(res, 200, { greeting: greet(url.searchParams.get('name')) });
     default: return send(res, 404, { error: 'not_found' });
   }
