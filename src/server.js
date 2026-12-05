@@ -1,5 +1,4 @@
 import http from 'node:http';
-import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { greet } from './greeting.js';
 
@@ -8,21 +7,14 @@ function send(res, status, body, type = 'application/json') {
   res.end(type === 'application/json' ? JSON.stringify(body) : body);
 }
 
-export const DEFAULT_SECRET_PATH = '/mnt/secrets/proof-secret-2';
-
-/** True only if the file can be opened for reading. Never reads or returns its contents. */
-function isReadable(path) {
-  try { fs.closeSync(fs.openSync(path, 'r')); return true; } catch { return false; }
-}
-
-/** Builds the request handler. Routes: GET /healthz, GET /, GET /greet?name=, GET /secret-check */
-export function createHandler({ secretPath = DEFAULT_SECRET_PATH } = {}) {
-  return (req, res) => route(req, res, secretPath);
+/** Builds the request handler. Routes: GET /healthz, GET /, GET /greet?name= */
+export function createHandler() {
+  return (req, res) => route(req, res);
 }
 
 export const handle = createHandler();
 
-function route(req, res, secretPath) {
+function route(req, res) {
   let url;
   try { url = new URL(req.url ?? '/', 'http://localhost'); } catch { return send(res, 400, { error: 'bad_request' }); } // e.g. a path of "//"
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'method_not_allowed' });
@@ -30,14 +22,13 @@ function route(req, res, secretPath) {
     case '/healthz': return send(res, 200, 'ok', 'text/plain');
     case '/': return send(res, 200, { service: 'utopic-pilot-service', message: 'Hello from the Utopic pilot service' });
     case '/greet': return send(res, 200, { greeting: greet(url.searchParams.get('name')) });
-    case '/secret-check': return send(res, 200, { present: isReadable(secretPath) });
     default: return send(res, 404, { error: 'not_found' });
   }
 }
 
 /** Starts the server; resolves once it is listening. Closes gracefully on SIGTERM/SIGINT when `signals` is true. */
-export function start({ port = Number(process.env.PORT) || 8080, host = '0.0.0.0', signals = false, secretPath } = {}) {
-  const server = http.createServer(secretPath === undefined ? handle : createHandler({ secretPath }));
+export function start({ port = Number(process.env.PORT) || 8080, host = '0.0.0.0', signals = false } = {}) {
+  const server = http.createServer(handle);
   if (signals) {
     const stop = () => {
       server.close(() => process.exit(0));
