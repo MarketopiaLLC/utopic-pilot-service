@@ -1,0 +1,64 @@
+name: PR verifier
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open pull request number
+        type: string
+        required: true
+
+permissions:
+  contents: write
+  checks: write
+  pull-requests: read
+  issues: write
+
+concurrency:
+  group: pr-verifier-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: independent-qc
+    steps:
+      - name: Refuse manual runs outside main
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run PR verifier from main and supply the pull request number."
+          exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Built from tools/independent-review/portable.py in the private policy
+      # repository. Verify the archive before extracting any file. Never load
+      # code from a PR or store the private reviewer in a public checkout.
+      - name: Verify private review package
+        env:
+          PACKAGE: ${{ secrets.QC_REVIEW_BUNDLE }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          printf '%s' "$PACKAGE" | base64 --decode > qc.zip
+          echo 'ef02ba30e25703fbf865bb4488760b03014f06ff5922b3858a99d3a93bdf5f01  qc.zip' | sha256sum --check
+          mkdir -m 700 qc
+          python3 -I -m zipfile -e qc.zip qc
+      - name: Review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          INDEPENDENT_REVIEW_OPENAI_API_KEY: ${{ secrets.INDEPENDENT_REVIEW_OPENAI_API_KEY }}
+          INDEPENDENT_REVIEW_ANTHROPIC_API_KEY: ${{ secrets.INDEPENDENT_REVIEW_ANTHROPIC_API_KEY }}
+          INDEPENDENT_REVIEW_OPENAI_PROJECT_ID: ${{ vars.INDEPENDENT_REVIEW_OPENAI_PROJECT_ID }}
+          QC_REPOSITORY: ${{ vars.QC_REPOSITORY }}
+          QC_INITIAL_COMMIT: ${{ vars.QC_INITIAL_COMMIT }}
+          QC_PUBLIC_KEY: ${{ vars.QC_PUBLIC_KEY }}
+          QC_SIGNING_KEY: ${{ secrets.QC_SIGNING_KEY }}
+          QC_LEDGER_KEY: ${{ secrets.QC_LEDGER_KEY }}
+        run: python3 -I "$RUNNER_TEMP/qc/portable.py" --run
