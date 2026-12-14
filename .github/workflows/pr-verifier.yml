@@ -1,0 +1,110 @@
+name: PR verifier
+
+# The other vendor reviews AI-authored PRs that touch risky paths: OpenAI for
+# Claude's work, Claude (Anthropic) for Codex's. Copied from MarketopiaLLC/grow-platform.
+# (money, auth, RLS/migrations, crypto/secrets, CI) and posts an advisory
+# review. Rules and tests: scripts/pr-verifier.mjs,
+# grow-platform scripts/__tests__/pr-verifier.test.mjs. Marketopia OS Phase 0.
+#
+# It never approves or merges. `request-changes` fails this check;
+# `approve` and `needs-human` pass it and label the PR. PRs it has no opinion
+# on (human-written, or no risky paths) get a green skip.
+#
+# SECURITY — why pull_request_target: the workflow file and the script both
+# come from the BASE branch, so a PR cannot edit its own reviewer. Nothing
+# from the PR is checked out or executed; the diff is read through the API
+# and handed to the model as untrusted data.
+#
+# DORMANT until OPENAI_API_KEY or INDEPENDENT_REVIEW_ANTHROPIC_API_KEY exists
+# (restricted keys in dedicated review projects with their own budgets).
+# Optional repo variables: VERIFIER_MODEL (default in scripts/pr-verifier.mjs),
+# VERIFIER_ANTHROPIC_MODEL (default claude-haiku-5-5), VERIFIER_MAX_DIFF_CHARS (default 120000).
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'PR number to review'
+        required: true
+        type: string
+      force:
+        description: 'Review even if not AI-authored / no risky paths'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-verifier-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    # The job is NEVER skipped by an `if:`. A skipped run replaces the earlier result for the same
+    # commit and masks a failed review as green (PR 5954: request-changes read CLEAN). So: no `labeled`
+    # trigger (our own verifier:* labels used to start a run that was skipped), and every push runs the
+    # job; scripts/pr-verifier.mjs decides, with no model call, whether a LATER push needs a review
+    # (decidePush: Marco's claude/fix-issue-* branches always; any other PR only if it was reviewed before).
+    runs-on: ubuntu-latest
+    # Reviewer keys live in this environment (main only), not in repository secrets.
+    environment: independent-qc
+    timeout-minutes: 15
+    steps:
+      - name: Check a reviewer key is configured
+        id: gate
+        env:
+          FROM_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository && github.event_name == 'pull_request_target' }}
+          HAS_KEY: ${{ secrets.INDEPENDENT_REVIEW_OPENAI_API_KEY != '' || secrets.INDEPENDENT_REVIEW_ANTHROPIC_API_KEY != '' }}
+        run: |
+          if [ "$FROM_FORK" = "true" ]; then
+            echo "::notice::Pull request from a fork: not reviewed (public repository; reviews cost money)."
+            echo "armed=false" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_KEY" != "true" ]; then
+            echo "::notice::No reviewer key set — verifier is dormant (by design, see header)."
+            echo "armed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "armed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Base branch only — never the PR's code. See SECURITY above.
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.armed == 'true'
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.armed == 'true'
+        with:
+          node-version: 20
+
+      - name: Ensure labels exist
+        if: steps.gate.outputs.armed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for spec in "verifier:approve|0E8A16|Second-vendor review found no problems" \
+                      "verifier:request-changes|B60205|Second-vendor review found blocker/major problems" \
+                      "verifier:needs-human|FBCA04|Second-vendor review could not judge safely"; do
+            IFS='|' read -r name color desc <<<"$spec"
+            gh label create "$name" -R "$GITHUB_REPOSITORY" --color "$color" --description "$desc" 2>/dev/null || true
+          done
+
+      - name: Review
+        if: steps.gate.outputs.armed == 'true'
+        env:
+          OPENAI_API_KEY: ${{ secrets.INDEPENDENT_REVIEW_OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.INDEPENDENT_REVIEW_ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          FORCE: ${{ inputs.force && '1' || '' }}
+          EVENT_ACTION: ${{ github.event.action }}
+          VERIFIER_MODEL: ${{ vars.VERIFIER_MODEL }}
+          VERIFIER_ANTHROPIC_MODEL: ${{ vars.VERIFIER_ANTHROPIC_MODEL }}
+          MAX_DIFF_CHARS: ${{ vars.VERIFIER_MAX_DIFF_CHARS }}
+        run: node scripts/pr-verifier.mjs
