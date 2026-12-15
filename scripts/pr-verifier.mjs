@@ -89,18 +89,6 @@ export function claudeEvidence(pr, commitMessages = []) {
   return null;
 }
 
-/**
- * A push to a PR that already has a review must be reviewed again, or a failed review would be replaced by a
- * newer commit nobody looked at. Marco's own repair branches always are. Pure; no model call.
- * reviews: the PR's reviews (any commit). Only bot reviews carrying a verifier receipt count.
- */
-export function decidePush({ action, headRef, sameRepo, reviews }) {
-  if (action !== 'synchronize') return { review: true, why: `event ${action || 'manual'}` };
-  if (sameRepo && String(headRef ?? '').startsWith('claude/fix-issue-')) return { review: true, why: 'Marco repair branch push' };
-  const before = (reviews ?? []).some((r) => r?.user?.login === 'github-actions[bot]' && r?.user?.type === 'Bot' && parseMarker(r.body));
-  return before ? { review: true, why: 'push to a pull request that was already reviewed' } : { review: false, why: 'later push to a pull request that was never reviewed' };
-}
-
 /** Was this PR written by Codex? Returns the evidence, or null. */
 export function codexEvidence(pr, commitMessages = []) {
   if (String(pr?.head?.ref ?? '').startsWith('codex/')) return 'branch codex/*';
@@ -412,11 +400,8 @@ export async function main(env = process.env) {
   const dry = env.DRY_RUN === '1' || env.DRY_RUN === 'true';
 
   const pr = await gh(env, `repos/${repo}/pulls/${n}`);
-  if (env.EVENT_ACTION === 'synchronize') {
-    const earlier = await ghAll(env, `repos/${repo}/pulls/${n}/reviews`, 5);
-    const push = decidePush({ action: 'synchronize', headRef: pr.head?.ref, sameRepo: pr.head?.repo?.full_name === repo, reviews: earlier });
-    if (!push.review) { console.log(`pr-verifier: PR #${n} skipped — ${push.why}.`); return 0; }
-  }
+  // Every push is judged on its own by shouldReview: skipping pushes to a never-reviewed PR let a head go green
+  // unreviewed after a first review failed before posting (provider outage). The sha+diff receipt stops repeat spend.
   const files = await ghAll(env, `repos/${repo}/pulls/${n}/files`);
   const commits = await ghAll(env, `repos/${repo}/pulls/${n}/commits`, 3);
   const decision = shouldReview({
@@ -439,7 +424,8 @@ export async function main(env = process.env) {
   const anthropic = decision.builder === 'codex';
   const model = anthropic ? env.VERIFIER_ANTHROPIC_MODEL || DEFAULT_ANTHROPIC_MODEL : env.VERIFIER_MODEL || DEFAULT_MODEL;
   const keyName = anthropic ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY';
-  if (!env[keyName]) throw new Error(`${keyName} is not set`);
+  // Each vendor's key is optional (the workflow arms on either): no key for this PR's reviewer = dormant, like no key at all.
+  if (!env[keyName]) { console.log(`::notice::pr-verifier: PR #${n} not reviewed — ${keyName} is not set (${decision.builder ?? 'unattributed'} PRs use it).`); return 0; }
 
   const maxChars = Number(env.MAX_DIFF_CHARS || DEFAULT_MAX_DIFF_CHARS);
   const { text: diff, omitted } = buildDiff(files, decision.risks, maxChars);
